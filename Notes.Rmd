@@ -1,0 +1,22 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+06 October 2026:
+
+Object_ID:  female ID  
+GMT_date:  timestamp, in GMT  
+Longitude: longitude  
+Latitude: latitude  
+Locale_E: x-coordinate in RT90 2.5 w projection  
+Locale_N: y-coordinate in RT90 2.5 w projection  
+sex: gender  
+area:  study site  
+yr: year of timestamp  
+jday: Julian Day of timestamp  
+estCalvingDate: Julian Day of parturition, confirmed in the field (when females enters the calving cluster)  
+partM: Julian Day of mean parturition at a given latitude, based on Neumann et al. 2020  
+part1: ‘merged’ info for those we do not have a parturition date, it contains the areal average, (as.integer(ifelse(is.na(d2$estCalvingDate), d2$partM, d2$estCalvingDate)))  
+part1_before: Julian Day 30 days before part1, d2$part1-31  
+part1_after: Julian Day 30 days after part1, d2$part1+31  

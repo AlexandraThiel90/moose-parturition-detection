@@ -1,0 +1,88 @@
+---
+title: "1_DATA_EXPLORATION"
+author: "Alexandra Thiel"
+date: "2026-10-06"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+library(data.table)
+library(tidyverse)
+library(lubridate)
+library(ggplot2)
+library(readxl)
+library(ggforce)
+```
+
+```{r read in data}
+
+DF <- read_csv("./DATA/GPS_DATA/Female_GPSData_20260828.csv")
+
+```
+
+```{r data prep}
+
+DF <- DF %>% 
+  mutate(across(where(is.character), as.factor)) |> 
+  arrange(area, Object_ID, GMT_date) |> 
+  group_by(Object_ID) |> 
+  mutate(time_diff = round(difftime(GMT_date, lag(GMT_date), units = "mins"))) |> 
+  mutate(calving_date = as.POSIXct(as.Date(paste0(yr, "-01-01")) + (partM - 1),
+                                   tz = "UTC"))
+
+str(DF)
+  
+
+```
+
+```{r overview}
+
+nlevels(DF$area)
+nlevels(DF$Object_ID)
+
+DF |> 
+  group_by(area, Object_ID, yr) |> 
+  filter(row_number()==1) |> 
+  group_by(area) |> 
+  summarise(n = n()) |> 
+  print(n = 30)
+
+```
+
+```{r calculate step length}
+
+setDT(DF)
+setorder(DF, Object_ID, yr, GMT_date)
+DF[, step_length := sqrt((Locale_E - shift(Locale_E))^2 +
+                         (Locale_N - shift(Locale_N))^2),
+   by = .(Object_ID, yr)]
+
+```
+
+```{r filter around average calving date for area}
+
+DF_calving <- DF %>%
+  filter(jday >= partM - 10, jday <= partM + 10)
+
+```
+
+```{r plot step length around average calving dates}
+
+vlines <- DF_calving %>% 
+  #filter(area == "Nordmaling") |> 
+  filter(area == "Tj\u00e5motis") |>
+  distinct(Object_ID, yr, calving_date)
+
+DF_calving |> 
+  #filter(area == "Nordmaling") |> 
+  filter(area == "Tj\u00e5motis") |> 
+  ggplot()+
+  geom_line(aes(x = GMT_date, y = step_length)) +
+  geom_vline(data = vlines,  aes(xintercept = calving_date),
+             colour = "red", linetype = "dashed") +
+  facet_wrap_paginate(~Object_ID + yr, scales = "free", page = 2, nrow = 3, ncol = 3)
+
+```
+
