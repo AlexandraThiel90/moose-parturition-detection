@@ -18,7 +18,7 @@ library(ggforce)
 
 ```{r read in data}
 
-DF <- read_csv("./DATA/GPS_DATA/Female_GPSData_20260828.csv")
+DF <- read_csv("./DATA/GPS_DATA/Female_GPSData_20261016.csv")
 
 ```
 
@@ -29,7 +29,7 @@ DF <- DF %>%
   arrange(area, Object_ID, GMT_date) |> 
   group_by(Object_ID) |> 
   mutate(time_diff = round(difftime(GMT_date, lag(GMT_date), units = "mins"))) |> 
-  mutate(calving_date = as.POSIXct(as.Date(paste0(yr, "-01-01")) + (partM - 1),
+  mutate(calving_date = as.POSIXct(as.Date(paste0(yr, "-01-01")) + (parturitionM1 - 1),
                                    tz = "UTC"))
 
 str(DF)
@@ -64,7 +64,7 @@ DF[, step_length := sqrt((Locale_E - shift(Locale_E))^2 +
 ```{r filter around average calving date for area}
 
 DF_calving <- DF %>%
-  filter(jday >= partM - 10, jday <= partM + 10)
+  filter(jday >= parturitionM1 - 10, jday <= parturitionM1 + 10)
 
 ```
 
@@ -72,17 +72,18 @@ DF_calving <- DF %>%
 
 vlines <- DF_calving %>% 
   #filter(area == "Nordmaling") |> 
-  filter(area == "Tj\u00e5motis") |>
+  filter(Object_ID == "aa_ac_05_005" & yr == "2005") |>
   distinct(Object_ID, yr, calving_date)
 
-DF_calving |> 
+DF_calving |>
+  as.data.frame() |> 
   #filter(area == "Nordmaling") |> 
-  filter(area == "Tj\u00e5motis") |> 
+  filter(Object_ID == "aa_ac_05_005" & yr == "2005") |>
   ggplot()+
-  geom_line(aes(x = GMT_date, y = step_length)) +
-  geom_vline(data = vlines,  aes(xintercept = calving_date),
-             colour = "red", linetype = "dashed") +
-  facet_wrap_paginate(~Object_ID + yr, scales = "free", page = 2, nrow = 3, ncol = 3)
+  geom_line(aes(x = GMT_date, y = step_length)) #+
+  # geom_vline(data = vlines,  aes(xintercept = calving_date),
+  #            colour = "red", linetype = "dashed") #+
+  #facet_wrap_paginate(~Object_ID + yr, scales = "free", page = 2, nrow = 3, ncol = 3)
 
 ```
 

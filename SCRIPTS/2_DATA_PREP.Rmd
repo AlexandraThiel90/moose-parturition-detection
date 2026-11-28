@@ -1,5 +1,5 @@
 ---
-title: "Step 2: GPS cleaning and irregularity"
+title: "GPS data preparation: cleaning, 30-min grid and 24-h windows"
 output: html_document
 editor_options: 
   chunk_output_type: console
@@ -14,22 +14,25 @@ library(dplyr)
 library(tidyr)
 library(lubridate)
 library(ggplot2)
-library(stringr)
-library(ggforce)
 
 ```
 
 ```{r settings}
 
-# files
-GPS_FILE <- "./DATA/GPS_DATA/Female_GPSData_20260828.csv"
-OUT_DIR  <- "./OUTPUT/2_DATA_PREP"
+# Which data? RUN is added to the name of everything this script writes, so that two data sets do not overwrite each other.
+#   ""      = the first data set: cut 31 days before and after the calving date (field date, or the mean date of the area)
+#   "_FULL" = the data of the whole season, NOT cut around the calving date (the same window for every female)
+# Use the same RUN in the other scripts.
+RUN      <- "_FULL"
+GPS_FILE <- "./DATA/GPS_DATA/Female_GPSData_20261016.csv"      # the file with the positions: write the name of your file here
+OUT_DIR  <- paste0("./OUTPUT/1_DATA_PREP", RUN)
 dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
-# time
-LOCAL_TZ <- "Europe/Stockholm"         # GMT_date is UTC; local time is used for calendar days and hour of day
+if (!file.exists(GPS_FILE)) stop("GPS_FILE does not exist. Write the name of the file with the positions in the settings.")
 
-# step 1: cleaning
+LOCAL_TZ <- "Europe/Stockholm"         # GMT_date is UTC; local time is used for calendar days
+
+# cleaning
 BBOX_EAST      <- c(1150000, 1950000)  # plausible RT90 2.5 gon V range for Sweden
 BBOX_NORTH     <- c(6100000, 7700000)
 MIN_FIXES      <- 100                  # female-years with fewer valid fixes are dropped
@@ -38,19 +41,26 @@ GROSS_DIST_M   <- 15000                # distance from running median that count
 SPIKE_SPEED_MH <- 1500                 # spikes: in AND out speed above this (m/h) ...
 SPIKE_COS      <- -0.97                # ... and almost straight back (cos of turn below this)
 SPIKE_MAX_DT_H <- 4                    # only judge spikes when neighbouring fixes are this close
-WINDOW_BEFORE  <- 31                   # season window around partM (days), same as the data extraction
-WINDOW_AFTER   <- 31
+DROP_SPIKES    <- FALSE                # TRUE = leave flagged spikes out (sensitivity analysis)
+SEASON_START   <- "04-01"              # calendar window of the calving season (month-day), the same for all areas
+SEASON_END     <- "07-31"              # (in the app: the data of the current season up to today)
 
-# step 2: irregularity
-NOMINAL_MIN          <- 30   # programmed fix interval
-DT_TOL_MIN           <- 5    # tolerance around multiples of 30 min
-LONG_GAP_H           <- 6
-REVIEW_FIX_SUCCESS   <- 0.8
-REVIEW_LONGEST_GAP_H <- 12
+# schedule and grid
+SCHEDULES_ANALYSE <- "30 min"          # later c("30 min", "60 min") together with GRID_MIN <- 60
+GRID_MIN          <- 30                # grid interval (min); with 60, the :30 fixes of 30-min collars drop out automatically
+DT_TOL_MIN        <- 5                 # tolerance for intervals (30 / 60 min) and between a fix and its grid slot
+MIN_PERIOD_DAYS   <- 10                # female-years with a shorter period are not used
+
+# trailing window
+WINDOW_H       <- 24
+WINDOW_SLOTS   <- WINDOW_H * 60 / GRID_MIN
+MIN_PROP_STEPS <- 0.6                  # window needs at least 60% of the possible steps, otherwise "insufficient data"
+MCP_PERCENT    <- 95                   # % of fixes kept for the 24-h MCP
+MIN_FIXES_3H   <- 6                    # 3-h MCP: at least 6 of the 8 possible 3-h fixes in the 24-h window
 
 ```
 
-# STEP 1: structure and cleaning
+# PART 1: cleaning
 
 ```{r data}
 
@@ -61,24 +71,43 @@ DF_GPS <- DF_RAW %>%
          DateTime = GMT_date,
          east = Locale_E,
          north = Locale_N,
-         Area = area) %>% 
+         Area = area,
+         partM = parturitionM,                  # mean parturition at that latitude (Julian day); only kept for information
+         estCalvingDate = estCalvingDateM1) %>% # field-confirmed parturition (Julian day; NA if not known), only for validation
   mutate(row_id = row_number(),
          DateTime = force_tz(DateTime, "UTC"),   # GMT_date is already UTC
          Date_local = as.Date(DateTime, tz = LOCAL_TZ),
          Year = year(Date_local),
          FY_ID = paste(MooseID, Year, sep = "_"))
 
-# check: should be 0 (our Year vs your yr column)
+# checks: 0 and 24
 DF_GPS %>% filter(Year != yr) %>% nrow()
-
-# check: should be 24 areas
 DF_GPS %>% distinct(Area) %>% nrow()
 
 ```
 
-All removals are stored in one column `REMOVE_REASON` (NA = keep). Nothing is deleted until the end, so every removed fix can be inspected.
+```{r field dates}
 
-```{r flag simple errors and duplicates}
+# how many female-years have a field-confirmed parturition date, and when (day of year)?
+FIELD <- DF_GPS %>% 
+  distinct(FY_ID, Year, Area, estCalvingDate)
+
+# check: should be 0 rows (one value per female-year)
+FIELD %>% count(FY_ID) %>% filter(n > 1)
+
+FIELD %>% summarise(n_FY = n(), 
+                    n_with_field_date = sum(!is.na(estCalvingDate)),
+                    median_doy = median(estCalvingDate, na.rm = TRUE),
+                    q10_doy = quantile(estCalvingDate, 0.1, na.rm = TRUE),
+                    q90_doy = quantile(estCalvingDate, 0.9, na.rm = TRUE))
+
+```
+
+The analysis uses a calendar window (SEASON_START to SEASON_END), the same for all female-years and independent of the mean or field parturition date, as it would be in a real-time app. NOTE: the first data set was extracted +-31 days around `parturitionM1` (the field date where known, otherwise the mean date `partM`), so there the data of each female-year cover only that period within the calendar window. The data of the whole season (`RUN <- "_FULL"`) must not be cut like that: a method that is developed on data cut around the calving has never seen what happens earlier or later in the season. The chunk `is the input cut` below shows whether the data are cut.
+
+All removals are stored in `REMOVE_REASON` (NA = keep), so every removed fix can be inspected in `GPS_FLAGGED.dat`.
+
+```{r flag errors and duplicates}
 
 DF_GPS <- DF_GPS %>% 
   mutate(REMOVE_REASON = case_when(is.na(MooseID) | MooseID == "" ~ "missing ID",
@@ -98,8 +127,6 @@ DF_GPS <- DF_GPS %>%
   ungroup() %>% 
   arrange(FY_ID, DateTime)
 
-DF_GPS %>% count(REMOVE_REASON)
-
 ```
 
 ```{r gross outliers}
@@ -118,39 +145,13 @@ DF_GPS <- DF_GPS %>%
   mutate(REMOVE_REASON = case_when(row_id %in% GROSS_OUTLIERS$row_id ~ "gross outlier",
                                    TRUE ~ REMOVE_REASON))
 
-nrow(GROSS_OUTLIERS)
-
 ```
 
-Spikes follow the logic of Bjørneraas et al. (2010): fast out, fast back, almost the same direction. Pass 2 catches spikes that were hidden next to another spike in pass 1.
+Spikes (Bjørneraas et al. 2010): fast out, fast back, almost the same direction. They are flagged, not removed: they can be real movement (e.g. flight from a predator, calf loss; Obermoller et al. 2019). Set `DROP_SPIKES <- TRUE` to leave them out as a sensitivity analysis.
 
 ```{r spikes}
 
-SPIKES_1 <- DF_GPS %>% 
-  filter(is.na(REMOVE_REASON)) %>% 
-  group_by(FY_ID) %>% 
-  mutate(dt_in = as.numeric(difftime(DateTime, lag(DateTime), units = "hours")),
-         dt_out = as.numeric(difftime(lead(DateTime), DateTime, units = "hours")),
-         dist_in = sqrt((east - lag(east))^2 + (north - lag(north))^2),
-         dist_out = sqrt((lead(east) - east)^2 + (lead(north) - north)^2),
-         cos_turn = ((east - lag(east)) * (lead(east) - east) + 
-                       (north - lag(north)) * (lead(north) - north)) / (dist_in * dist_out)) %>% 
-  ungroup() %>% 
-  filter(dt_in <= SPIKE_MAX_DT_H, dt_out <= SPIKE_MAX_DT_H,
-         dist_in / dt_in > SPIKE_SPEED_MH, dist_out / dt_out > SPIKE_SPEED_MH,
-         cos_turn < SPIKE_COS)
-
-SPIKES_1 %>% 
-  summarise(n_1000 = sum(dist_in / dt_in > 1000 & dist_out / dt_out > 1000),
-            n_1500 = n(),
-            n_2000 = sum(dist_in / dt_in > 2000 & dist_out / dt_out > 2000))
-
-DF_GPS <- DF_GPS %>% 
-  mutate(REMOVE_REASON = case_when(row_id %in% SPIKES_1$row_id ~ "spike",
-                                   TRUE ~ REMOVE_REASON))
-
-# pass 2
-SPIKES_2 <- DF_GPS %>% 
+SPIKES <- DF_GPS %>% 
   filter(is.na(REMOVE_REASON)) %>% 
   group_by(FY_ID) %>% 
   mutate(dt_in = as.numeric(difftime(DateTime, lag(DateTime), units = "hours")),
@@ -165,469 +166,301 @@ SPIKES_2 <- DF_GPS %>%
          cos_turn < SPIKE_COS)
 
 DF_GPS <- DF_GPS %>% 
-  mutate(REMOVE_REASON = case_when(row_id %in% SPIKES_2$row_id ~ "spike",
-                                   TRUE ~ REMOVE_REASON))
+  mutate(spike_flag = row_id %in% SPIKES$row_id)
 
-nrow(SPIKES_1)
-nrow(SPIKES_2)
+sum(DF_GPS$spike_flag)
 
 ```
-
-```{r spike visualisation}
-
-
-# all spikes from both passes, with speeds and turning angle
-SPIKES_ALL <- bind_rows(SPIKES_1 %>% mutate(pass = 1),
-                        SPIKES_2 %>% mutate(pass = 2)) %>% 
-  mutate(speed_in = dist_in / dt_in,
-         speed_out = dist_out / dt_out,
-         turn_deg = acos(pmin(pmax(cos_turn, -1), 1)) * 180 / pi)   # 180 = exactly straight back
-
-SPIKES_ALL %>% count(pass)
-
-# random sample of spikes to look at (change the seed to see others)
-set.seed(1)
-SPIKE_SAMPLE <- SPIKES_ALL %>% 
-  slice_sample(n = min(16, nrow(SPIKES_ALL))) %>% 
-  mutate(spike_nr = row_number(),
-         label = paste0(FY_ID, " (pass ", pass, ")\nin ", round(speed_in), " m/h, out ", round(speed_out), 
-                        " m/h, turn ", round(turn_deg), " deg"))
-
-# all fixes +-3 h around each sampled spike, positions relative to the spike
-SPIKE_CONTEXT <- SPIKE_SAMPLE %>% 
-  dplyr::select(spike_nr, label, FY_ID, spike_time = DateTime, spike_east = east, spike_north = north) %>% 
-  inner_join(DF_GPS %>% dplyr::select(FY_ID, DateTime, east, north, REMOVE_REASON), 
-             by = "FY_ID", relationship = "many-to-many") %>% 
-  filter(abs(as.numeric(difftime(DateTime, spike_time, units = "hours"))) <= 3) %>% 
-  mutate(rel_east = east - spike_east,
-         rel_north = north - spike_north,
-         Status = case_when(is.na(REMOVE_REASON) ~ "valid",
-                            REMOVE_REASON == "spike" ~ "spike",
-                            TRUE ~ "removed (other reason)")) %>% 
-  arrange(spike_nr, DateTime)
-
-# square plotting area per panel, so distances are not distorted
-SPIKE_EXTENT <- SPIKE_CONTEXT %>% 
-  group_by(spike_nr, label) %>% 
-  summarise(mid_east = (min(rel_east) + max(rel_east)) / 2,
-            mid_north = (min(rel_north) + max(rel_north)) / 2,
-            half = max(diff(range(rel_east)), diff(range(rel_north))) / 2 * 1.1 + 50,
-            .groups = "drop") %>% 
-  crossing(sign = c(-1, 1)) %>% 
-  mutate(rel_east = mid_east + sign * half, rel_north = mid_north + sign * half)
-
-ggplot(SPIKE_CONTEXT, aes(x = rel_east, y = rel_north)) +
-  geom_blank(data = SPIKE_EXTENT) +
-  # track as recorded (incl. spikes) and track after cleaning
-  geom_path(data = SPIKE_CONTEXT %>% filter(Status != "removed (other reason)"), colour = "red", alpha = 0.5) +
-  geom_path(data = SPIKE_CONTEXT %>% filter(Status == "valid"), colour = "black") +
-  geom_point(aes(colour = Status), size = 1.5) +
-  scale_colour_manual(values = c("valid" = "black", "spike" = "red", "removed (other reason)" = "grey60")) +
-  facet_wrap(~label, scales = "free") +
-  labs(x = "Easting relative to spike (m)", y = "Northing relative to spike (m)", colour = "",
-       caption = "Fixes within +-3 h of the spike. Red line = track as recorded, black line = track after cleaning.") +
-  theme_light() +
-  theme(aspect.ratio = 1, strip.text = element_text(size = 7), legend.position = "bottom")
-
-
-
-
-# all fixes where the moose turned (almost) straight back, spikes and valid fixes together
-REVERSALS <- DF_GPS %>% 
-  filter(is.na(REMOVE_REASON) | REMOVE_REASON == "spike") %>% 
-  group_by(FY_ID) %>% 
-  mutate(dt_in = as.numeric(difftime(DateTime, lag(DateTime), units = "hours")),
-         dt_out = as.numeric(difftime(lead(DateTime), DateTime, units = "hours")),
-         dist_in = sqrt((east - lag(east))^2 + (north - lag(north))^2),
-         dist_out = sqrt((lead(east) - east)^2 + (lead(north) - north)^2),
-         cos_turn = ((east - lag(east)) * (lead(east) - east) + 
-                       (north - lag(north)) * (lead(north) - north)) / (dist_in * dist_out)) %>% 
-  ungroup() %>% 
-  filter(dt_in <= SPIKE_MAX_DT_H, dt_out <= SPIKE_MAX_DT_H, cos_turn < SPIKE_COS) %>% 
-  mutate(speed_in = dist_in / dt_in,
-         speed_out = dist_out / dt_out,
-         Status = case_when(is.na(REMOVE_REASON) ~ "valid", TRUE ~ "spike")) %>% 
-  arrange(Status == "spike")   # spikes plotted on top
-
-REVERSALS %>% count(Status)
-
-# do the spikes stand out from normal back-and-forth movement, or does the threshold cut through a cloud?
-REVERSALS %>% 
-  ggplot(aes(x = speed_in, y = speed_out, colour = Status)) +
-  geom_point(size = 0.4, alpha = 0.3) +
-  geom_vline(xintercept = SPIKE_SPEED_MH, linetype = 2) +
-  geom_hline(yintercept = SPIKE_SPEED_MH, linetype = 2) +
-  scale_x_log10() +
-  scale_y_log10() +
-  scale_colour_manual(values = c("valid" = "black", "spike" = "red")) +
-  labs(x = "Speed in (m/h, log scale)", y = "Speed out (m/h, log scale)", colour = "",
-       caption = paste0("Only fixes with a near U-turn (cos < ", SPIKE_COS, "). Dashed lines = speed threshold.")) +
-  theme_light()
-
-REVERSALS %>% 
-  mutate(min_speed = pmin(speed_in, speed_out),
-         speed_class = cut(min_speed, breaks = c(0, 500, 750, 1000, 1500, 2000, 3000, 5000, Inf), dig.lab = 5)) %>% 
-  count(speed_class)
-
-```
-
 
 ```{r season window}
 
-# done last, so the outlier filters above could use the whole track
-# reference = mean parturition date at that latitude (partM), never the individual date
-
-# check: partM should have one value per female-year (should be 0 rows)
-DF_GPS %>% distinct(FY_ID, partM) %>% count(FY_ID) %>% filter(n > 1)
-
+# calendar window, the same for all female-years (local calendar dates)
 DF_GPS <- DF_GPS %>% 
-  mutate(Ref_date = as.Date(paste0(Year, "-01-01")) + (partM - 1),
-         Rel_day = as.numeric(Date_local - Ref_date),
-         REMOVE_REASON = case_when(is.na(REMOVE_REASON) & !between(Rel_day, -WINDOW_BEFORE, WINDOW_AFTER) ~ "outside season window",
+  mutate(REMOVE_REASON = case_when(is.na(REMOVE_REASON) & 
+                                     !between(Date_local, as.Date(paste0(Year, "-", SEASON_START)), as.Date(paste0(Year, "-", SEASON_END))) ~ "outside season window",
                                    TRUE ~ REMOVE_REASON))
 
-# check: female-years without partM (kept without season window, should be none)
-DF_GPS %>% filter(is.na(Ref_date)) %>% distinct(FY_ID)
-
 ```
 
-```{r cleaning summary and save}
+```{r clean data and fix schedule}
 
-DF_GPS %>% count(REMOVE_REASON)
-
-REMOVED_BY_FY <- DF_GPS %>% 
-  filter(!is.na(REMOVE_REASON)) %>% 
-  count(FY_ID, REMOVE_REASON) %>% 
-  pivot_wider(names_from = REMOVE_REASON, values_from = n, values_fill = 0)
-
+# valid fixes, interval to the previous and next fix, and the schedule of each fix:
+# 30 min if at least one neighbouring interval is ~30 min, 60 min if one is ~60 min (and none is 30), 
+# otherwise "other" (mainly the 3-h schedule). A single missed fix does not break the 30-min schedule.
 DF_GPS_CLEAN <- DF_GPS %>% 
-  filter(is.na(REMOVE_REASON)) %>% 
+  filter(is.na(REMOVE_REASON), !(DROP_SPIKES & spike_flag)) %>% 
+  group_by(FY_ID) %>% 
+  mutate(dt_min = as.numeric(difftime(DateTime, lag(DateTime), units = "mins")),
+         dt_next = lead(dt_min)) %>% 
+  ungroup() %>% 
+  mutate(Fix_schedule = case_when(abs(dt_min - 30) <= DT_TOL_MIN | abs(dt_next - 30) <= DT_TOL_MIN ~ "30 min",
+                                  abs(dt_min - 60) <= DT_TOL_MIN | abs(dt_next - 60) <= DT_TOL_MIN ~ "60 min",
+                                  TRUE ~ "other")) %>% 
   dplyr::select(FY_ID, MooseID, Year, Area, DateTime, Date_local, east, north, 
-                partM, estCalvingDate, Ref_date, Rel_day, row_id)
-
-fwrite(DF_GPS, "./DATA/GPS_FLAGGED.dat")          # all fixes incl. REMOVE_REASON
-fwrite(DF_GPS_CLEAN, "./DATA/GPS_CLEAN.dat")
-fwrite(DF_GPS %>% count(REMOVE_REASON), paste0(OUT_DIR, "/STEP1_CLEANING_LOG.dat"))
-fwrite(REMOVED_BY_FY, paste0(OUT_DIR, "/STEP1_REMOVED_BY_FY.dat"))
-
-DF_GPS_CLEAN %>% summarise(n_fixes = n(), n_FY = n_distinct(FY_ID), n_moose = n_distinct(MooseID), n_areas = n_distinct(Area))
+                partM, estCalvingDate, dt_min, Fix_schedule, spike_flag, row_id)
 
 ```
 
-# STEP 2: how irregular are the data?
+```{r is the input cut}
 
-```{r intervals}
-
-DF_GPS_CLEAN <- DF_GPS_CLEAN %>% 
-  arrange(FY_ID, DateTime) %>% 
-  group_by(FY_ID) %>% 
-  mutate(dt_min = as.numeric(difftime(DateTime, lag(DateTime), units = "mins"))) %>% 
-  ungroup() %>% 
-  mutate(k = round(dt_min / NOMINAL_MIN),
-         on_grid = abs(dt_min - k * NOMINAL_MIN) <= DT_TOL_MIN,
-         Interval_class = case_when(is.na(dt_min) ~ NA_character_,
-                                    dt_min < NOMINAL_MIN - DT_TOL_MIN ~ "shorter than 30 min",
-                                    k == 1 & on_grid ~ "regular",
-                                    dt_min >= LONG_GAP_H * 60 ~ "long gap",
-                                    k == 2 & on_grid ~ "1 fix missed",
-                                    k <= 4 & on_grid ~ "2-3 fixes missed",
-                                    on_grid ~ "4+ fixes missed (< long gap)",
-                                    TRUE ~ "off schedule"),
-         # minutes from the nearest :00/:30 slot (negative = early, positive = late)
-         offset_min = (as.numeric(DateTime) / 60) %% NOMINAL_MIN,
-         offset_min = case_when(offset_min > NOMINAL_MIN / 2 ~ offset_min - NOMINAL_MIN, TRUE ~ offset_min)) %>% 
-  dplyr::select(-k, -on_grid)
-
-INTERVAL_CLASSES <- DF_GPS_CLEAN %>% 
-  filter(!is.na(Interval_class)) %>% 
-  count(Interval_class) %>% 
-  mutate(percentage = round(n / sum(n) * 100, 2)) %>% 
-  arrange(desc(n))
-
-INTERVAL_CLASSES
-fwrite(INTERVAL_CLASSES, paste0(OUT_DIR, "/STEP2_INTERVAL_CLASSES.dat"))
-
-# time between fixes (everything above 4 h collected in the last bar)
+# Check: are the data cut around the calving date (field date, or the mean date of the area)?
+# Days from her first position to the calving date, and from the calving date to her last position.
+# Cut data: about 31 days before and after for nearly all (share_31_before close to 1).
+# Data of the whole season: the days differ between females (few days before for early calvers, many for late ones).
 DF_GPS_CLEAN %>% 
-  filter(!is.na(dt_min)) %>% 
-  mutate(dt_plot = pmin(dt_min, 245)) %>% 
-  ggplot(aes(x = dt_plot)) +
-  geom_histogram(binwidth = 2.5, boundary = 0) +
-  scale_y_continuous(trans = "log1p", breaks = c(0, 10, 100, 1000, 10000, 100000, 1000000)) +
-  scale_x_continuous(breaks = seq(0, 240, 30)) +
-  labs(x = "Minutes since previous fix (last bar = more than 4 h)", y = "Number of intervals (log scale)") +
-  theme_light()
-
-# timing jitter around the programmed :00/:30 slots
-DF_GPS_CLEAN %>% 
-  ggplot(aes(x = offset_min)) +
-  geom_histogram(binwidth = 0.5, boundary = 0) +
-  labs(x = "Minutes from nearest :00/:30 slot", y = "Number of fixes") +
-  theme_light()
-
-```
-
-```{r GPS schedules}
-
-# share of each interval length per female-year
-SCHEDULE <- DF_GPS_CLEAN %>% 
-  filter(!is.na(dt_min)) %>% 
-  mutate(dt_round = round(dt_min / NOMINAL_MIN) * NOMINAL_MIN) %>% 
-  group_by(FY_ID, Area, Year) %>% 
-  summarise(n_intervals = n(),
-            prop_30 = mean(dt_round == 30),
-            prop_60 = mean(dt_round == 60),
-            prop_180 = mean(dt_round == 180),
-            .groups = "drop")
-
-# how many female-years are mostly on 30 min, 1 h or 3 h?
-SCHEDULE %>% 
-  mutate(main_schedule = case_when(prop_30 >= 0.5 ~ "30 min",
-                                   prop_60 >= 0.5 ~ "60 min",
-                                   prop_180 >= 0.5 ~ "180 min",
-                                   TRUE ~ "mixed")) %>% 
-  count(main_schedule)
-
-# does the 3-h schedule belong to certain years or areas?
-SCHEDULE %>% 
-  group_by(Year) %>% 
-  summarise(n_FY = n(), mean_prop_180 = mean(prop_180), mean_prop_60 = mean(prop_60)) %>% 
-  print(n = Inf)
-
-# 60-min intervals: spread over the day, or only at certain hours (alternating schedule)?
-DF_GPS_CLEAN %>% 
-  filter(round(dt_min / NOMINAL_MIN) * NOMINAL_MIN == 60) %>% 
-  mutate(Hour_local = hour(with_tz(DateTime, LOCAL_TZ))) %>% 
-  count(Hour_local) %>% 
-  ggplot(aes(x = Hour_local, y = n)) +
-  geom_col() +
-  scale_x_continuous(breaks = 0:23) +
-  labs(x = "Hour of day (local time)", y = "Number of 60-min intervals") +
-  theme_light()
-
-# schedule over the season: daily share of 3-h intervals per female-year
-DF_GPS_CLEAN %>% 
-  filter(!is.na(dt_min)) %>% 
-  group_by(FY_ID, Area, Rel_day = floor(Rel_day)) %>% 
-  summarise(prop_180 = mean(round(dt_min / NOMINAL_MIN) * NOMINAL_MIN == 180), .groups = "drop") %>% 
-  group_by(Rel_day) %>% 
-  summarise(mean_prop_180 = mean(prop_180)) %>% 
-  ggplot(aes(x = Rel_day, y = mean_prop_180)) +
-  geom_line() +
-  labs(x = "Day relative to partM", y = "Mean share of 3-h intervals") +
-  theme_light()
-
-```
-
-
-```{r summary per female-year}
-
-FY_SUMMARY <- DF_GPS_CLEAN %>% 
-  group_by(FY_ID, MooseID, Year, Area) %>% 
-  summarise(first_fix = min(DateTime),
-            last_fix = max(DateTime),
-            span_days = as.numeric(difftime(last_fix, first_fix, units = "days")),
-            n_fixes = n(),
-            n_expected = floor(as.numeric(difftime(last_fix, first_fix, units = "mins")) / NOMINAL_MIN) + 1,
-            fix_success = n_fixes / n_expected,
-            prop_regular = mean(Interval_class == "regular", na.rm = TRUE),
-            n_gaps_2h = sum(dt_min >= 120, na.rm = TRUE),
-            n_gaps_long = sum(dt_min >= LONG_GAP_H * 60, na.rm = TRUE),
-            longest_gap_h = max(dt_min, na.rm = TRUE) / 60,
-            offset_median = median(offset_min),
-            first_rel_day = min(Rel_day),
-            last_rel_day = max(Rel_day),
-            .groups = "drop") %>% 
-  mutate(review_reason = paste0(case_when(fix_success < REVIEW_FIX_SUCCESS ~ "low fix success; ", TRUE ~ ""),
-                                case_when(longest_gap_h > REVIEW_LONGEST_GAP_H ~ "long gap; ", TRUE ~ ""),
-                                case_when(abs(offset_median) > DT_TOL_MIN ~ "shifted schedule; ", TRUE ~ ""),
-                                case_when(first_rel_day > -WINDOW_BEFORE + 7 ~ "short baseline; ", TRUE ~ "")),
-         review = review_reason != "") %>% 
-  arrange(Area, FY_ID)
-
-FY_SUMMARY %>% count(review)
-fwrite(FY_SUMMARY, paste0(OUT_DIR, "/STEP2_FY_SUMMARY.dat"))
-
-
-# areas sorted from north to south
-AREA_ORDER <- DF_GPS_CLEAN %>% 
-  group_by(Area) %>% 
-  summarise(mean_north = mean(north)) %>% 
-  arrange(desc(mean_north)) %>% 
-  pull(Area)
-
-# continuous tracking segments: a new segment starts after a gap >= LONG_GAP_H
-DF_SEGMENTS <- DF_GPS_CLEAN %>% 
-  arrange(FY_ID, DateTime) %>% 
-  group_by(FY_ID) %>% 
-  mutate(segment = cumsum(is.na(dt_min) | dt_min >= LONG_GAP_H * 60)) %>% 
-  group_by(FY_ID, MooseID, Year, Area, partM, segment) %>% 
-  summarise(start = with_tz(min(DateTime), LOCAL_TZ),
-            end = with_tz(max(DateTime), LOCAL_TZ),
-            .groups = "drop") %>% 
-  mutate(start_doy = yday(start) + hour(start) / 24 + minute(start) / 1440,
-         end_doy = yday(end) + hour(end) / 24 + minute(end) / 1440,
-         Area = factor(Area, levels = AREA_ORDER),
-         FY_label = paste(Year, MooseID)) %>% 
-  arrange(Area, Year, MooseID) %>% 
-  mutate(FY_label = factor(FY_label, levels = rev(unique(FY_label))))
-
-fwrite(DF_SEGMENTS, paste0(OUT_DIR, "/STEP2_TRACKING_SEGMENTS.dat"), bom = TRUE)
-
-# x-axis as day of year, labelled with dates (leap years shift by max. 1 day)
-DATE_BREAKS <- yday(as.Date(c("2001-04-15", "2001-05-01", "2001-05-15", "2001-06-01", "2001-06-15", "2001-07-01", "2001-07-15")))
-
-P_GANTT <- DF_SEGMENTS %>% 
-  ggplot() +
-  geom_segment(aes(x = start_doy, xend = end_doy, y = FY_label, yend = FY_label, colour = Year), linewidth = 1) +
-  geom_point(data = DF_SEGMENTS %>% distinct(Area, FY_label, partM), 
-             aes(x = partM, y = FY_label), shape = "|", size = 3, colour = "red") +
-  scale_x_continuous(breaks = DATE_BREAKS, labels = c("15 Apr", "1 May", "15 May", "1 Jun", "15 Jun", "1 Jul", "15 Jul")) +
-  scale_colour_viridis_c(breaks = seq(2000, 2030, 4)) +
-  facet_grid(Area ~ ., scales = "free_y", space = "free_y") +
-  labs(x = "Date", y = "Female-year", colour = "Year",
-       caption = paste0("Lines = tracking periods (broken at gaps >= ", LONG_GAP_H, " h); red tick = partM")) +
-  theme_light() +
-  theme(axis.text.y = element_text(size = 4), 
-        strip.text.y = element_text(angle = 0), 
-        panel.spacing = unit(0.5, "mm"))
-
-DF_SEGMENTS %>% 
-  ggplot() +
-  geom_segment(aes(x = start_doy, xend = end_doy, y = FY_label, yend = FY_label, colour = Year), linewidth = 1) +
-  geom_point(data = DF_SEGMENTS %>% distinct(Area, FY_label, partM), 
-             aes(x = partM, y = FY_label), shape = "|", size = 3, colour = "red") +
-  scale_x_continuous(breaks = DATE_BREAKS, labels = c("15 Apr", "1 May", "15 May", "1 Jun", "15 Jun", "1 Jul", "15 Jul")) +
-  scale_colour_viridis_c(breaks = seq(2000, 2030, 4)) +
-  facet_grid(Area ~ ., scales = "free_y", space = "free_y") +
-  labs(x = "Date", y = "Female-year", colour = "Year",
-       caption = paste0("Lines = tracking periods (broken at gaps >= ", LONG_GAP_H, " h); red tick = partM")) +
-  theme_light() +
-  theme(axis.text.y = element_text(size = 4), 
-        strip.text.y = element_text(angle = 0), 
-        panel.spacing = unit(0.5, "mm"))+
-  facet_wrap_paginate(~Area, ncol = 1, nrow = 1, page = 6, scale = "free")
-
-P_GANTT
-ggsave(paste0(OUT_DIR, "/STEP2_GANTT.png"), P_GANTT, width = 10, height = 30, dpi = 200, limitsize = FALSE)
-
-# number of female-years per area and year
-P_AREA_YEAR <- FY_SUMMARY %>% 
-  count(Area, Year) %>% 
-  mutate(Area = factor(Area, levels = rev(AREA_ORDER))) %>% 
-  ggplot(aes(x = Year, y = Area, fill = n)) +
-  geom_tile(colour = "white") +
-  geom_text(aes(label = n), size = 3) +
-  scale_fill_viridis_c(option = "mako", direction = -1) +
-  scale_x_continuous(breaks = seq(2000, 2030, 2)) +
-  labs(x = "Year", y = "Area (north to south)", fill = "Female-years") +
-  theme_light()
-
-P_AREA_YEAR
-ggsave(paste0(OUT_DIR, "/STEP2_AREA_YEAR.png"), P_AREA_YEAR, width = 10, height = 7, dpi = 200)
-
-```
-
-```{r daily fix success, fig.height=25, fig.width=10}
-
-# days without any fix inside the tracking period are added with 0 fixes;
-# first and last day of a track are partial days and left out of the plots
-DF_DAILY <- DF_GPS_CLEAN %>% 
-  count(FY_ID, Area, Ref_date, Date_local, name = "n_fixes") %>% 
-  group_by(FY_ID, Area, Ref_date) %>% 
-  complete(Date_local = seq(min(Date_local), max(Date_local), by = "day"), fill = list(n_fixes = 0)) %>% 
-  mutate(partial_day = Date_local == min(Date_local) | Date_local == max(Date_local)) %>% 
-  ungroup() %>% 
-  mutate(fix_success = pmin(n_fixes / (1440 / NOMINAL_MIN), 1), #daily fix success is the number of fixes on that calendar day divided by 48, the number of 30-minute positions in a full day
-         Rel_day = as.numeric(Date_local - Ref_date))
-
-fwrite(DF_DAILY, paste0(OUT_DIR, "/STEP2_DAILY_FIX_SUCCESS.dat"))
-
-DF_DAILY %>% 
-  filter(!partial_day) %>% 
-  left_join(FY_SUMMARY %>% dplyr::select(FY_ID, fix_success_total = fix_success), by = "FY_ID") %>% 
-  mutate(FY_ID = reorder(FY_ID, fix_success_total)) %>% 
-  ggplot(aes(x = Rel_day, y = FY_ID, fill = fix_success)) +
-  geom_tile() +
-  geom_vline(xintercept = 0, colour = "white", linetype = 2) +
-  scale_fill_viridis_c(limits = c(0, 1)) +
-  facet_grid(Area ~ ., scales = "free_y", space = "free_y") +
-  labs(x = "Day relative to mean parturition date at that latitude (partM)", y = "Female-year", fill = "Daily fix success") +
-  theme_light() +
-  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
-        strip.text.y = element_text(angle = 0), panel.spacing = unit(0.5, "mm"))
-
-```
-
-```{r fix success by hour of day}
-
-DF_GPS_CLEAN %>% 
-  mutate(Hour_local = hour(with_tz(DateTime, LOCAL_TZ))) %>% 
-  count(Hour_local) %>% 
-  mutate(fix_success = n / (sum(FY_SUMMARY$span_days) * 60 / NOMINAL_MIN)) %>% 
-  ggplot(aes(x = Hour_local, y = fix_success)) +
-  geom_col() +
-  coord_cartesian(ylim = c(0, 1)) +
-  scale_x_continuous(breaks = 0:23) +
-  labs(x = "Hour of day (local time)", y = "Fix success (approx.)") +
-  theme_light()
-
-```
-
-Run this chunk once `estCalvingDate` has been filled in (set `eval=TRUE` or run it by hand).
-
-```{r fix success around field calving date, eval=FALSE}
-
-# field-confirmed calving date (day the female entered the calving cluster)
-DF_VISUAL <- DF_GPS_CLEAN %>% 
-  filter(!is.na(estCalvingDate)) %>% 
-  distinct(FY_ID, Year, estCalvingDate) %>% 
-  mutate(VisualDate = as.Date(paste0(Year, "-01-01")) + (estCalvingDate - 1)) %>% 
-  dplyr::select(FY_ID, VisualDate)
-
-# how many female-years have a field calving date
-nrow(DF_VISUAL)
-
-DF_DAILY_VIS <- DF_DAILY %>% 
-  filter(!partial_day) %>% 
-  inner_join(DF_VISUAL, by = "FY_ID") %>% 
-  mutate(Rel_vis = as.numeric(Date_local - VisualDate)) %>% 
-  filter(between(Rel_vis, -30, 30))
-
-DF_DAILY_VIS %>% 
-  group_by(Rel_vis) %>% 
-  summarise(mean = mean(fix_success), se = sd(fix_success) / sqrt(n()), .groups = "drop") %>% 
-  ggplot(aes(x = Rel_vis, y = mean)) +
-  geom_ribbon(aes(ymin = mean - 1.96 * se, ymax = mean + 1.96 * se), alpha = 0.25) +
-  geom_line() +
-  geom_point(size = 1) +
-  geom_vline(xintercept = 0, linetype = 2) +
-  labs(x = "Day relative to field calving date", y = "Mean daily fix success (95% CI)") +
-  theme_light()
-
-# paired comparison per female-year: calving days (0 to 2) vs baseline (-20 to -5)
-FIX_SUCCESS_PAIRED <- DF_DAILY_VIS %>% 
-  mutate(Period = case_when(between(Rel_vis, -20, -5) ~ "baseline",
-                            between(Rel_vis, 0, 2) ~ "calving")) %>% 
-  filter(!is.na(Period)) %>% 
-  group_by(FY_ID, Period) %>% 
-  summarise(fix_success = mean(fix_success), .groups = "drop") %>% 
-  pivot_wider(names_from = Period, values_from = fix_success) %>% 
-  filter(!is.na(baseline), !is.na(calving))
-
-FIX_SUCCESS_PAIRED %>% 
+  group_by(FY_ID, Year, estCalvingDate, partM) %>% 
+  summarise(first_day = min(Date_local), last_day = max(Date_local), .groups = "drop") %>% 
+  mutate(has_field_date = !is.na(estCalvingDate),
+         calving = as.Date(paste0(Year, "-01-01")) + coalesce(estCalvingDate, partM) - 1,
+         days_before = as.numeric(calving - first_day),
+         days_after = as.numeric(last_day - calving)) %>% 
+  group_by(has_field_date) %>% 
   summarise(n_FY = n(),
-            median_baseline = median(baseline),
-            median_calving = median(calving),
-            median_difference = median(calving - baseline),
-            prop_lower_at_calving = mean(calving < baseline))
-
-wilcox.test(FIX_SUCCESS_PAIRED$calving, FIX_SUCCESS_PAIRED$baseline, paired = TRUE, exact = FALSE)
+            before_q10 = quantile(days_before, 0.1), before_median = median(days_before), before_q90 = quantile(days_before, 0.9),
+            after_q10 = quantile(days_after, 0.1), after_median = median(days_after), after_q90 = quantile(days_after, 0.9),
+            share_31_before = round(mean(between(days_before, 30, 32)), 2)) %>% 
+  print(width = Inf)
 
 ```
 
-```{r save step 2}
+```{r cleaning summary}
 
-fwrite(DF_GPS_CLEAN, "./DATA/GPS_CLEAN_INTERVALS.dat")
+CLEANING_LOG <- DF_GPS %>% count(REMOVE_REASON)
+CLEANING_LOG
+
+DF_GPS_CLEAN %>% count(spike_flag)
+DF_GPS_CLEAN %>% count(Fix_schedule) %>% mutate(percentage = round(n / sum(n) * 100, 2))
+
+fwrite(DF_GPS, paste0("./DATA/GPS_FLAGGED", RUN, ".dat"))        # all fixes incl. REMOVE_REASON and spike_flag
+fwrite(CLEANING_LOG, paste0(OUT_DIR, "/CLEANING_LOG.dat"), bom = TRUE)
+
+```
+
+# PART 2: schedule, 30-min grid and 24-h windows
+
+## Schedule and tracking period per female-year
+
+The main schedule of a female-year is 60 min if it has more hours covered by 60-min fixes than by 30-min fixes. The period runs from the first to the last fix of that schedule. Gaps inside the period stay in and become missing slots on the grid.
+
+```{r schedule per female-year}
+
+PERIOD_30 <- DF_GPS_CLEAN %>% 
+  filter(Fix_schedule == "30 min") %>% 
+  group_by(FY_ID) %>% 
+  summarise(start_30 = min(DateTime), end_30 = max(DateTime), .groups = "drop")
+
+PERIOD_60 <- DF_GPS_CLEAN %>% 
+  filter(Fix_schedule %in% c("30 min", "60 min")) %>% 
+  group_by(FY_ID) %>% 
+  summarise(start_60 = min(DateTime), end_60 = max(DateTime), .groups = "drop")
+
+FY_SCHEDULE <- DF_GPS_CLEAN %>% 
+  group_by(FY_ID, MooseID, Year, Area, partM, estCalvingDate) %>% 
+  summarise(hours_30 = sum(Fix_schedule == "30 min") * 0.5,
+            hours_60 = sum(Fix_schedule == "60 min") * 1,
+            .groups = "drop") %>% 
+  left_join(PERIOD_30, by = "FY_ID") %>% 
+  left_join(PERIOD_60, by = "FY_ID") %>% 
+  mutate(period_start = if_else(hours_60 > hours_30, start_60, start_30),
+         period_end = if_else(hours_60 > hours_30, end_60, end_30),
+         period_days = as.numeric(difftime(period_end, period_start, units = "days")),
+         Schedule = case_when(is.na(period_days) | period_days < MIN_PERIOD_DAYS ~ "no usable period",
+                              hours_60 > hours_30 ~ "60 min",
+                              TRUE ~ "30 min"),
+         # period start and end as day of year (local time)
+         start_doy = yday(with_tz(period_start, LOCAL_TZ)),
+         end_doy = yday(with_tz(period_end, LOCAL_TZ))) %>% 
+  dplyr::select(-start_30, -end_30, -start_60, -end_60)
+
+FY_SCHEDULE %>% count(Schedule)
+
+# when do the 30-min periods start and end (day of year), and how long are they?
+FY_SCHEDULE %>% 
+  filter(Schedule == "30 min") %>% 
+  summarise(n_FY = n(),
+            median_start_doy = median(start_doy),
+            median_end_doy = median(end_doy),
+            median_period_days = median(period_days))
+
+fwrite(FY_SCHEDULE, paste0(OUT_DIR, "/FY_SCHEDULE.dat"), bom = TRUE)
+
+```
+
+The data BEFORE the period (mostly the 3-h schedule) are kept as well: they are used for the baseline of the 3-h MCP (see below), so that females calving early in their 30-min period can still be assessed. Data after the period are cut off. `In_period` marks the 30-min (or 60-min) period itself.
+
+```{r keep the period, label all, filter for the analysis}
+
+# all female-years with a usable period: everything up to the end of the period, labelled with their schedule
+DF_PERIOD <- DF_GPS_CLEAN %>% 
+  inner_join(FY_SCHEDULE %>% 
+               filter(Schedule != "no usable period") %>% 
+               dplyr::select(FY_ID, Schedule, period_start, period_end), 
+             by = "FY_ID") %>% 
+  filter(DateTime <= period_end) %>% 
+  mutate(In_period = DateTime >= period_start) %>% 
+  dplyr::select(-period_start, -period_end)
+
+fwrite(DF_PERIOD, paste0("./DATA/GPS_PERIOD_ALL_SCHEDULES", RUN, ".dat"))
+
+# the analysis uses only the selected schedule(s)
+DF_ANALYSIS <- DF_PERIOD %>% 
+  filter(Schedule %in% SCHEDULES_ANALYSE)
+
+DF_ANALYSIS %>% summarise(n_fixes = n(), n_FY = n_distinct(FY_ID), n_moose = n_distinct(MooseID), n_areas = n_distinct(Area))
+
+```
+
+## Regular grid
+
+Every fix is assigned to its nearest grid slot (:00/:30). Every expected slot between the first and last slot of a female-year gets a row; slots without a fix stay empty (no interpolation).
+
+```{r grid}
+
+DF_SLOTS <- DF_ANALYSIS %>% 
+  mutate(Slot = as.POSIXct(round(as.numeric(DateTime) / (GRID_MIN * 60)) * GRID_MIN * 60, 
+                           origin = "1970-01-01", tz = "UTC"),
+         slot_offset_min = abs(as.numeric(difftime(DateTime, Slot, units = "mins"))))
+
+# fixes too far from a slot, and second fixes in the same slot (keep the one closest to the slot)
+DF_SLOTS %>% summarise(n_too_far = sum(slot_offset_min > DT_TOL_MIN))
+
+DF_SLOTS <- DF_SLOTS %>% 
+  filter(slot_offset_min <= DT_TOL_MIN) %>% 
+  arrange(FY_ID, Slot, slot_offset_min) %>% 
+  distinct(FY_ID, Slot, .keep_all = TRUE)
+
+FY_INFO <- FY_SCHEDULE %>% 
+  dplyr::select(FY_ID, MooseID, Year, Area, partM, estCalvingDate, Schedule, period_start)
+
+DF_GRID <- DF_SLOTS %>% 
+  group_by(FY_ID) %>% 
+  reframe(Slot = seq(min(Slot), max(Slot), by = GRID_MIN * 60)) %>% 
+  left_join(DF_SLOTS %>% dplyr::select(FY_ID, Slot, DateTime, east, north, spike_flag, row_id), by = c("FY_ID", "Slot")) %>% 
+  left_join(FY_INFO, by = "FY_ID") %>% 
+  mutate(has_fix = !is.na(east),
+         In_period = Slot >= period_start - minutes(DT_TOL_MIN),
+         # day of year as a decimal number (local time), e.g. 145.5 = noon on day 145
+         Doy = yday(with_tz(Slot, LOCAL_TZ)) + (hour(with_tz(Slot, LOCAL_TZ)) + minute(Slot) / 60) / 24) %>% 
+  dplyr::select(-period_start) %>% 
+  arrange(FY_ID, Slot)
+
+# share of slots with a fix, before and during the period
+DF_GRID %>% group_by(In_period) %>% summarise(n_slots = n(), prop_with_fix = mean(has_fix))
+
+```
+
+## Steps and trailing 24-h windows
+
+A step is only computed between fixes in two adjacent slots; a step across a gap is missing, not longer. For every slot the window covers the previous 24 h (the slot itself and the 47 before it). Spatial extent = rolling 24-h minimum convex polygon (rMCP), the method reported as 99% accurate for moose calving in the method comparison for mule deer (Movement Ecology 2024, doi 10.1186/s40462-024-00450-4; original moose study = their ref. 27). We use the 95% MCP (the 5% of fixes farthest from the window's centre are left out), the common default in ecology, so a single outlying fix (e.g. a flagged spike) does not blow up the polygon.
+
+This chunk and the next take several minutes each on the full data (one polygon per slot).
+
+```{r steps and windows}
+
+DF_GRID <- DF_GRID %>% 
+  group_by(FY_ID) %>% 
+  mutate(step_m = sqrt((east - lag(east))^2 + (north - lag(north))^2),     # NA if one of the two slots is empty
+         # trailing windows (data.table rolling functions, right-aligned = previous WINDOW_SLOTS slots)
+         n_steps_win = frollsum(as.numeric(!is.na(step_m)), WINDOW_SLOTS),
+         mean_step_win = frollmean(step_m, WINDOW_SLOTS, na.rm = TRUE),
+         # median step: robust to single extreme steps (e.g. flagged spikes)
+         median_step_win = frollapply(step_m, WINDOW_SLOTS, median, na.rm = TRUE),
+         # 24-h MCP area (ha): frollapply hands the row numbers of each window to the function,
+         # which takes the fixes in those rows, drops the farthest (100 - MCP_PERCENT)%,
+         # and computes the area of the convex hull (shoelace formula)
+         mcp_ha_win = frollapply(as.numeric(seq_len(n())), WINDOW_SLOTS, function(i) {
+           e <- east[i]
+           n <- north[i]
+           e_ok <- e[!is.na(e)]
+           n_ok <- n[!is.na(e)]
+           if (length(e_ok) < 3) return(NA_real_)
+           d <- sqrt((e_ok - mean(e_ok))^2 + (n_ok - mean(n_ok))^2)
+           keep <- order(d)[seq_len(ceiling(length(d) * MCP_PERCENT / 100))]
+           e_ok <- e_ok[keep]
+           n_ok <- n_ok[keep]
+           h <- chull(e_ok, n_ok)
+           h2 <- c(h[-1], h[1])
+           abs(sum(e_ok[h] * n_ok[h2] - e_ok[h2] * n_ok[h])) / 2 / 10000
+         })) %>% 
+  ungroup() %>% 
+  mutate(Window_status = case_when(is.na(n_steps_win) ~ "window not full",
+                                   n_steps_win / WINDOW_SLOTS < MIN_PROP_STEPS ~ "insufficient data",
+                                   TRUE ~ "ok"),
+         # values only where the window has enough data
+         mean_step_win = case_when(Window_status == "ok" ~ mean_step_win),
+         median_step_win = case_when(Window_status == "ok" ~ median_step_win),
+         mcp_ha_win = case_when(Window_status == "ok" ~ mcp_ha_win))
+
+DF_GRID %>% count(In_period, Window_status) %>% mutate(percentage = round(n / sum(n) * 100, 2))
+
+```
+
+## 3-h MCP (comparable before and during the 30-min period)
+
+A 24-h MCP from 48 fixes is not comparable with one from 8 fixes. To compare the time before the 30-min period (3-h schedule) with the period itself, a second 24-h MCP is computed from the fixes on the 3-h times only (e.g. 00:00, 03:00, ...), both before and during the period. Method A uses it for the baseline and the MCP ratio, so the baseline can reach back into the 3-h data. The 3-h times of each female-year are taken from her 3-h data (most common hour modulo 3); without 3-h data, the most common value of all female-years is used.
+
+```{r 3-h MCP}
+
+# 3-h times of each female-year: most common (hour modulo 3) of her full-hour fixes before the period
+H3 <- DF_GRID %>% 
+  filter(has_fix, !In_period, minute(Slot) == 0) %>% 
+  count(FY_ID, h3 = hour(Slot) %% 3) %>% 
+  group_by(FY_ID) %>% 
+  slice_max(n, n = 1, with_ties = FALSE) %>% 
+  ungroup() %>% 
+  dplyr::select(FY_ID, h3)
+
+H3_ALL <- H3 %>% count(h3) %>% slice_max(n, n = 1, with_ties = FALSE) %>% pull(h3)
+
+DF_GRID <- DF_GRID %>% 
+  left_join(H3, by = "FY_ID") %>% 
+  mutate(h3 = coalesce(h3, H3_ALL),
+         is_3h_slot = minute(Slot) == 0 & hour(Slot) %% 3 == h3,
+         east_3h = case_when(is_3h_slot ~ east),
+         north_3h = case_when(is_3h_slot ~ north)) %>% 
+  group_by(FY_ID) %>% 
+  mutate(mcp3h_ha_win = frollapply(as.numeric(seq_len(n())), WINDOW_SLOTS, function(i) {
+           e_ok <- east_3h[i][!is.na(east_3h[i])]
+           n_ok <- north_3h[i][!is.na(east_3h[i])]
+           if (length(e_ok) < MIN_FIXES_3H) return(NA_real_)
+           h <- chull(e_ok, n_ok)
+           h2 <- c(h[-1], h[1])
+           abs(sum(e_ok[h] * n_ok[h2] - e_ok[h2] * n_ok[h])) / 2 / 10000
+         })) %>% 
+  ungroup() %>% 
+  dplyr::select(-east_3h, -north_3h)
+
+# share of slots with a 3-h MCP value, before and during the period
+DF_GRID %>% group_by(In_period) %>% summarise(prop_with_mcp3h = mean(!is.na(mcp3h_ha_win)))
+
+```
+
+```{r example female-years, fig.height=10, fig.width=12}
+
+# first look at the signal: 24-h MCP (3-h fixes) and median step for 12 random female-years (change the seed to see others)
+# blue = field-confirmed parturition date (if known)
+set.seed(1)
+EXAMPLE_FY <- DF_GRID %>% distinct(FY_ID) %>% slice_sample(n = 12) %>% pull(FY_ID)
+
+DF_GRID %>% 
+  filter(FY_ID %in% EXAMPLE_FY) %>% 
+  dplyr::select(FY_ID, Doy, estCalvingDate, `Median step (m / 30 min)` = median_step_win, `24-h MCP, 3-h fixes (ha)` = mcp3h_ha_win) %>% 
+  pivot_longer(-c(FY_ID, Doy, estCalvingDate), names_to = "Metric", values_to = "value") %>% 
+  ggplot(aes(x = Doy, y = value, colour = Metric)) +
+  geom_line(na.rm = TRUE) +
+  geom_vline(aes(xintercept = estCalvingDate), colour = "blue", na.rm = TRUE) +
+  scale_y_log10() +
+  scale_colour_brewer(palette = "Dark2") +
+  facet_wrap(~FY_ID) +
+  labs(x = "Day of year", y = "Trailing 24-h value (log scale)", colour = "",
+       caption = "Gaps in the lines = windows with insufficient data") +
+  theme_light() +
+  theme(legend.position = "bottom")
+
+```
+
+```{r save}
+
+fwrite(DF_GRID, paste0("./DATA/GPS_GRID_", GRID_MIN, "MIN", RUN, ".dat"))
 
 ```
